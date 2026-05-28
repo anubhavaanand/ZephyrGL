@@ -7,6 +7,7 @@ use web_sys::WebGl2RenderingContext;
 
 mod spatial;
 mod physics;
+mod audio;
 
 #[wasm_bindgen]
 pub struct Engine {
@@ -15,6 +16,7 @@ pub struct Engine {
     spatial_index: spatial::SpatialOctree,
     physics_system: physics::PhysicsEngine,
     physics_handles: Vec<Option<rapier3d::dynamics::RigidBodyHandle>>,
+    audio_system: audio::SpatialAudioSystem,
 }
 
 #[wasm_bindgen]
@@ -65,12 +67,15 @@ impl Engine {
         let mut spatial_index = spatial::SpatialOctree::new(world_limit, MAX_ENTITIES, 4);
         spatial_index.clear_and_rebuild(&world.positions, &world.active_mask, world.entity_count);
 
+        let audio_system = audio::SpatialAudioSystem::new(25.0);
+
         Ok(Engine {
             world,
             renderer,
             spatial_index,
             physics_system,
             physics_handles,
+            audio_system,
         })
     }
 
@@ -167,5 +172,14 @@ impl Engine {
     /// Fetch total active entities inside the system
     pub fn get_entity_count(&self) -> usize {
         self.world.entity_count
+    }
+
+    /// Vector-calculates stereo panning and linear volume attenuation for a sound source pos
+    /// with respect to user's camera translation and yaw angle. Returns a Vec [volume, pan].
+    pub fn get_spatial_audio_gain(&self, emit_x: f32, emit_y: f32, emit_z: f32, cam_x: f32, cam_y: f32, cam_z: f32, cam_yaw: f32) -> Vec<f32> {
+        let emit_pos = Position { x: emit_x, y: emit_y, z: emit_z };
+        let cam_pos = Position { x: cam_x, y: cam_y, z: cam_z };
+        let (volume, pan) = self.audio_system.compute_spatial_gain(&emit_pos, &cam_pos, cam_yaw);
+        vec![volume, pan]
     }
 }

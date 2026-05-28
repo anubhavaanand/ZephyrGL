@@ -75,6 +75,18 @@ export class ClientEngine {
   private currentFrameTime = 16.6;
   private initTime = performance.now();
   
+  // Post-processing offscreen framebuffer structures (Pillar 12)
+  private postProgram: WebGLProgram | null = null;
+  private fbo: WebGLFramebuffer | null = null;
+  private fboTexture: WebGLTexture | null = null;
+  private depthRBO: WebGLRenderbuffer | null = null;
+
+  // Pre-allocated Vector Spatial Audio Node pools (Pillar 11)
+  private audioCtx: AudioContext | null = null;
+  private audioPool: Array<{ panNode: StereoPannerNode; gainNode: GainNode }> = [];
+  private audioPoolIndex = 0;
+  private lastSoundTime = 0;
+
   // Streaming Simulation logs
   private logsBucket: StreamingLog[] = [];
   private onStatsCallback: (stats: EngineStats) => void;
@@ -258,6 +270,9 @@ export class ClientEngine {
     // Spawn 800 dense, beautiful glowing starfield entities initially
     this.spawnDefaultCrystals(800);
 
+    // Create and link screen-space post-processing shaders and buffers
+    this.initPostProcessing();
+
     // Set initial logs
     this.pushLog("Initial", "Loading master package indices", 0, "loaded");
   }
@@ -351,6 +366,13 @@ export class ClientEngine {
   private setupInputHandlers(canvas: HTMLCanvasElement) {
     canvas.addEventListener("click", () => {
       canvas.requestPointerLock();
+      
+      // Lazily boot Web Audio Context to comply with browser autoplay safety policies
+      if (!this.audioCtx) {
+        this.initializeAudioPool();
+      } else if (this.audioCtx.state === "suspended") {
+        this.audioCtx.resume();
+      }
     });
 
     const handleKeyDown = (e: KeyboardEvent) => {
@@ -482,6 +504,9 @@ export class ClientEngine {
     if (this.cleanupListeners) {
       this.cleanupListeners();
     }
+    if (this.audioCtx) {
+      this.audioCtx.close();
+    }
   }
 
   public triggerSectorFetch(sectorName: string) {
@@ -536,6 +561,13 @@ export class ClientEngine {
 
   public resize(width: number, height: number) {
     this.gl.viewport(0, 0, width, height);
+    if (this.fboTexture && this.depthRBO) {
+      const gl = this.gl;
+      gl.bindTexture(gl.TEXTURE_2D, this.fboTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.bindRenderbuffer(gl.RENDERBUFFER, this.depthRBO);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, width, height);
+    }
   }
 
   // Render systems Loop execute
@@ -576,8 +608,37 @@ export class ClientEngine {
       }
     }
 
+    // Render dynamic spatial ambient audio triggers (Pillar 11)
+    if (this.audioCtx && time - this.lastSoundTime > 2200) {
+      this.lastSoundTime = time;
+      const randomIdx = Math.floor(Math.random() * this.activeEntitiesCount);
+      if (heapI32[ACTIVE_OFFSET + randomIdx] === 1) {
+        const emitX = heapF32[POS_OFFSET + randomIdx * 3];
+        const emitY = heapF32[POS_OFFSET + randomIdx * 3 + 1];
+        const emitZ = heapF32[POS_OFFSET + randomIdx * 3 + 2];
+
+        const dx = emitX - this.camX;
+        const dy = emitY - this.camY;
+        const dz = emitZ - this.camZ;
+        const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+        const maxDist = 25.0;
+
+        if (distance <= maxDist) {
+          const volume = Math.max(0, 1.0 - distance / maxDist);
+          const angle = Math.atan2(dz, dx) - this.yaw;
+          const pan = Math.sin(angle); // Stereo panning [-1.0, 1.0]
+          this.playSpatialSound(volume, pan);
+        }
+      }
+    }
+
+    // Capture scene into offscreen FBO (Pillar 12)
+    if (this.fbo) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+    }
+
     // DRAW RENDERING SYSTEMS
-    gl.clearColor(0.04, 0.04, 0.06, 1.0);
+    gl.clearColor(0.012, 0.012, 0.018, 1.0);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.enable(gl.DEPTH_TEST);
 
@@ -795,6 +856,14 @@ export class ClientEngine {
       }
     }
 
+    // Resolve offscreen FBO capture and run screen-space post processing vignette pass
+    if (this.fbo && this.postProgram && this.fboTexture) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.useProgram(this.postProgram);
+      gl.bindTexture(gl.TEXTURE_2D, this.fboTexture);
+      gl.drawArrays(gl.TRIANGLES, 0, 3);
+    }
+
     // Submit telemetry logs
     const vram = this.currentTextureType === "uncompressed" 
       ? 64 + (this.activeEntitiesCount * 0.05) // spikes heavy uncompressed RGBA VRAM footprints
@@ -819,6 +888,142 @@ export class ClientEngine {
       camYaw: this.yaw.toFixed(2),
       camPitch: this.pitch.toFixed(2),
     });
+  }
+
+  private initializeAudioPool() {
+    try {
+      const AudioCtxClass = window.AudioContext || (window as any).webkitAudioContext;
+      if (!AudioCtxClass) return;
+
+      this.audioCtx = new AudioCtxClass();
+      
+      const poolSize = 8;
+      for (let i = 0; i < poolSize; i++) {
+        const panNode = this.audioCtx.createStereoPanner();
+        const gainNode = this.audioCtx.createGain();
+
+        panNode.connect(gainNode);
+        gainNode.connect(this.audioCtx.destination);
+        gainNode.gain.setValueAtTime(0, this.audioCtx.currentTime);
+
+        this.audioPool.push({ panNode, gainNode });
+      }
+      this.pushLog("Audio", "Vector Panner Node Pool allocated", 0, "loaded");
+    } catch (err) {
+      console.warn("Could not bootstrap spatial audio drivers:", err);
+    }
+  }
+
+  private playSpatialSound(volume: number, pan: number) {
+    if (!this.audioCtx || this.audioPool.length === 0) return;
+    try {
+      if (this.audioCtx.state === "suspended") {
+        this.audioCtx.resume();
+      }
+
+      const voice = this.audioPool[this.audioPoolIndex];
+      this.audioPoolIndex = (this.audioPoolIndex + 1) % this.audioPool.length;
+
+      const now = this.audioCtx.currentTime;
+      voice.panNode.pan.setValueAtTime(pan, now);
+      voice.gainNode.gain.setValueAtTime(0, now);
+      voice.gainNode.gain.linearRampToValueAtTime(volume * 0.08, now + 0.05);
+      voice.gainNode.gain.exponentialRampToValueAtTime(0.001, now + 1.2);
+
+      const osc = this.audioCtx.createOscillator();
+      osc.type = "sine";
+      osc.frequency.setValueAtTime(260 + Math.random() * 440, now);
+      osc.connect(voice.panNode);
+      osc.start(now);
+      osc.stop(now + 1.3);
+    } catch (err) {
+      // Gracefully prevent context errors in closed frames
+    }
+  }
+
+  private playSpatialSoundAt(x: number, y: number, z: number) {
+    const dx = x - this.camX;
+    const dy = y - this.camY;
+    const dz = z - this.camZ;
+    const distance = Math.sqrt(dx * dx + dy * dy + dz * dz);
+    const maxDist = 25.0;
+
+    if (distance <= maxDist) {
+      const volume = Math.max(0, 1.0 - distance / maxDist);
+      const angle = Math.atan2(dz, dx) - this.yaw;
+      const pan = Math.sin(angle); // Stereo panning [-1.0, 1.0]
+      this.playSpatialSound(volume, pan);
+    }
+  }
+
+  private initPostProcessing() {
+    const gl = this.gl;
+    const width = this.canvas.width || 1280;
+    const height = this.canvas.height || 720;
+
+    try {
+      this.fbo = gl.createFramebuffer();
+      gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
+
+      this.fboTexture = gl.createTexture();
+      gl.bindTexture(gl.TEXTURE_2D, this.fboTexture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, width, height, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, this.fboTexture, 0);
+
+      this.depthRBO = gl.createRenderbuffer();
+      gl.bindRenderbuffer(gl.RENDERBUFFER, this.depthRBO);
+      gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_COMPONENT16, width, height);
+      gl.framebufferRenderbuffer(gl.FRAMEBUFFER, gl.DEPTH_ATTACHMENT, gl.RENDERBUFFER, this.depthRBO);
+
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        console.warn("Offscreen framebuffer incomplete.");
+      }
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+      const postVert = `#version 300 es
+        precision highp float;
+        out vec2 v_texCoord;
+        void main() {
+          vec2 grid = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+          v_texCoord = grid;
+          gl_Position = vec4(grid * 2.0 - 1.0, 0.0, 1.0);
+        }
+      `;
+
+      const postFrag = `#version 300 es
+        precision highp float;
+        in vec2 v_texCoord;
+        uniform sampler2D u_screenTexture;
+        out vec4 fragColor;
+        void main() {
+          vec3 rawColor = texture(u_screenTexture, v_texCoord).rgb;
+          vec2 uv = v_texCoord - 0.5;
+          float vignette = 1.0 - dot(uv, uv) * 0.55;
+          vec3 gradedColor = pow(rawColor * vignette, vec3(1.15));
+          fragColor = vec4(gradedColor, 1.0);
+        }
+      `;
+
+      const vs = this.compileShader(gl.VERTEX_SHADER, postVert);
+      const fs = this.compileShader(gl.FRAGMENT_SHADER, postFrag);
+      
+      this.postProgram = gl.createProgram();
+      if (!this.postProgram) throw new Error("FBO shader creation crashed.");
+      gl.attachShader(this.postProgram, vs);
+      gl.attachShader(this.postProgram, fs);
+      gl.linkProgram(this.postProgram);
+
+      if (!gl.getProgramParameter(this.postProgram, gl.LINK_STATUS)) {
+        throw new Error("Post shaders failed linking.");
+      }
+      this.pushLog("Renderer", "Blit vignette framebuffer compiled and bound", 0, "loaded");
+    } catch (err) {
+      console.warn("Could not setup post-processing buffers:", err);
+    }
   }
 }
 

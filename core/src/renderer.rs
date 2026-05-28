@@ -1,9 +1,10 @@
 // ZephyrGL WebGL2 Low-Overhead Instanced Renderer Core
 
 use web_sys::{
-    WebGl2RenderingContext as GL, WebGlBuffer, WebGlProgram, WebGlShader, WebGlUniformLocation
+    WebGl2RenderingContext as GL, WebGlBuffer, WebGlProgram, WebGlShader, WebGlUniformLocation,
+    WebGlFramebuffer, WebGlTexture, WebGlRenderbuffer
 };
-use crate::ecs::World;
+use crate::ecs::{World, MAX_ENTITIES};
 use crate::math::Mat4;
 
 pub struct Renderer {
@@ -16,6 +17,7 @@ pub struct Renderer {
     view_pos_location: WebGlUniformLocation,
     intensity_location: WebGlUniformLocation,
     projection_matrix: [f32; 16],
+    post_pipeline: PostProcessingPipeline,
 }
 
 impl Renderer {
@@ -166,6 +168,9 @@ impl Renderer {
         let mut proj = [0.0; 16];
         Mat4::perspective(&mut proj, 60.0 * std::f32::consts::PI / 180.0, 16.0 / 9.0, 0.1, 1000.0);
 
+        // Initialize our high-performance screen-space post processing FBO stack (1280x720 default bounds)
+        let post_pipeline = PostProcessingPipeline::new(&gl, 1280, 720)?;
+
         Ok(Renderer {
             gl,
             program,
@@ -176,6 +181,7 @@ impl Renderer {
             view_pos_location,
             intensity_location,
             projection_matrix: proj,
+            post_pipeline,
         })
     }
 
@@ -184,6 +190,7 @@ impl Renderer {
         self.gl.viewport(0, 0, width, height);
         let aspect = width as f32 / height as f32;
         Mat4::perspective(&mut self.projection_matrix, 60.0 * std::f32::consts::PI / 180.0, aspect, 0.1, 1000.0);
+        self.post_pipeline.resize(&self.gl, width, height);
     }
 
     /// Render standard world systems with full instanced drawings
@@ -197,8 +204,11 @@ impl Renderer {
     ) {
         let gl = &self.gl;
         
+        // Render scene to our offscreen color texture frame capture
+        self.post_pipeline.begin_capture(gl);
+        
         // Clear viewport canvas
-        gl.clear_color(0.05, 0.05, 0.08, 1.0);
+        gl.clear_color(0.012, 0.012, 0.018, 1.0);
         gl.clear(GL::COLOR_BUFFER_BIT | GL::DEPTH_BUFFER_BIT);
         gl.enable(GL::DEPTH_TEST);
 
@@ -280,6 +290,9 @@ impl Renderer {
         gl.vertex_attrib_divisor(3, 0);
         gl.vertex_attrib_divisor(4, 0);
         gl.vertex_attrib_divisor(5, 0);
+
+        // End offscreen capture and blit resulting texture onto the main backbuffer
+        self.post_pipeline.end_capture(gl);
     }
 }
 
@@ -292,4 +305,108 @@ fn compile_shader(gl: &GL, shader_type: u32, source: &str) -> Result<WebGlShader
         return Err(gl.get_shader_info_log(&shader).unwrap_or_else(|| "Shader compile error".into()));
     }
     Ok(shader)
+}
+
+// Zero-allocation Post-Processing Pipeline FBO stack and screen-space shader blitter
+pub struct PostProcessingPipeline {
+    fbo: WebGlFramebuffer,
+    color_texture: WebGlTexture,
+    depth_rbo: WebGlRenderbuffer,
+    post_program: WebGlProgram,
+}
+
+impl PostProcessingPipeline {
+    pub fn new(gl: &GL, width: i32, height: i32) -> Result<Self, String> {
+        let fbo = gl.create_framebuffer().ok_or("Failed to create FBO")?;
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&fbo));
+
+        let color_texture = gl.create_texture().ok_or("Failed to create FBO texture")?;
+        gl.bind_texture(GL::TEXTURE_2D, Some(&color_texture));
+        
+        gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_internal_format(
+            GL::TEXTURE_2D, 0, GL::RGBA as i32,
+            width, height, 0, GL::RGBA, GL::UNSIGNED_BYTE, None
+        ).map_err(|e| format!("Failed to create offscreen texture: {:?}", e))?;
+        
+        gl.tex_parameter_i32(GL::TEXTURE_2D, GL::TEXTURE_MIN_FILTER, GL::LINEAR as i32);
+        gl.tex_parameter_i32(GL::TEXTURE_2D, GL::TEXTURE_MAG_FILTER, GL::LINEAR as i32);
+        gl.tex_parameter_i32(GL::TEXTURE_2D, GL::TEXTURE_WRAP_S, GL::CLAMP_TO_EDGE as i32);
+        gl.tex_parameter_i32(GL::TEXTURE_2D, GL::TEXTURE_WRAP_T, GL::CLAMP_TO_EDGE as i32);
+
+        gl.framebuffer_texture_2d(
+            GL::FRAMEBUFFER, GL::COLOR_ATTACHMENT0,
+            GL::TEXTURE_2D, Some(&color_texture), 0
+        );
+
+        let depth_rbo = gl.create_renderbuffer().ok_or("Failed to create depth renderbuffer")?;
+        gl.bind_renderbuffer(GL::RENDERBUFFER, Some(&depth_rbo));
+        gl.renderbuffer_storage(GL::RENDERBUFFER, GL::DEPTH_COMPONENT16, width, height);
+        gl.framebuffer_renderbuffer(GL::FRAMEBUFFER, GL::DEPTH_ATTACHMENT, GL::RENDERBUFFER, Some(&depth_rbo));
+
+        // Ultra-performance full-screen blit shader utilizing zero buffer allocations
+        let post_vert = r#"#version 300 es
+            precision highp float;
+            out vec2 v_texCoord;
+            void main() {
+                vec2 grid = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2);
+                v_texCoord = grid;
+                gl_Position = vec4(grid * 2.0 - 1.0, 0.0, 1.0);
+            }
+        "#;
+
+        let post_frag = r#"#version 300 es
+            precision highp float;
+            in vec2 v_texCoord;
+            uniform sampler2D u_screenTexture;
+            out vec4 fragColor;
+            void main() {
+                vec3 rawColor = texture(u_screenTexture, v_texCoord).rgb;
+                
+                // Calculate high-performance cinematic vignette
+                vec2 uv = v_texCoord - 0.5;
+                float vignette = 1.0 - dot(uv, uv) * 0.5;
+                
+                // Apply subtle color grading curve in parallel on fragment processing cores
+                vec3 gradedColor = pow(rawColor * vignette, vec3(1.1));
+                fragColor = vec4(gradedColor, 1.0);
+            }
+        "#;
+
+        let vs = compile_shader(gl, GL::VERTEX_SHADER, post_vert)?;
+        let fs = compile_shader(gl, GL::FRAGMENT_SHADER, post_frag)?;
+
+        let post_program = gl.create_program().ok_or("Failed to create post program")?;
+        gl.attach_shader(&post_program, &vs);
+        gl.attach_shader(&post_program, &fs);
+        gl.link_program(&post_program);
+
+        if !gl.get_program_parameter(&post_program, GL::LINK_STATUS).as_bool().unwrap_or(false) {
+            return Err(gl.get_program_info_log(&post_program).unwrap_or_else(|| "Unknown linking failure".into()));
+        }
+
+        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+
+        Ok(PostProcessingPipeline { fbo, color_texture, depth_rbo, post_program })
+    }
+
+    pub fn begin_capture(&self, gl: &GL) {
+        gl.bind_framebuffer(GL::FRAMEBUFFER, Some(&self.fbo));
+    }
+
+    pub fn end_capture(&self, gl: &GL) {
+        gl.bind_framebuffer(GL::FRAMEBUFFER, None);
+        gl.use_program(Some(&self.post_program));
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.color_texture));
+        gl.draw_arrays(GL::TRIANGLES, 0, 3);
+    }
+
+    pub fn resize(&self, gl: &GL, width: i32, height: i32) {
+        gl.bind_texture(GL::TEXTURE_2D, Some(&self.color_texture));
+        let _ = gl.tex_image_2d_with_i32_and_i32_and_i32_and_format_and_type_and_internal_format(
+            GL::TEXTURE_2D, 0, GL::RGBA as i32,
+            width, height, 0, GL::RGBA, GL::UNSIGNED_BYTE, None
+        );
+        gl.bind_renderbuffer(GL::RENDERBUFFER, Some(&self.depth_rbo));
+        gl.renderbuffer_storage(GL::RENDERBUFFER, GL::DEPTH_COMPONENT16, width, height);
+    }
 }

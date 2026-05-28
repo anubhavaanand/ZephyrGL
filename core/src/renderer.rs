@@ -1,0 +1,243 @@
+// ZephyrGL WebGL2 Low-Overhead Instanced Renderer Core
+
+use web_sys::{
+    WebGl2RenderingContext as GL, WebGlBuffer, WebGlProgram, WebGlShader, WebGlUniformLocation
+};
+use crate::ecs::World;
+use crate::math::Mat4;
+
+pub struct Renderer {
+    gl: GL,
+    program: WebGlProgram,
+    vbo: WebGlBuffer,
+    instance_buffer: WebGlBuffer,
+    mvp_location: WebGlUniformLocation,
+    projection_matrix: [f32; 16],
+}
+
+impl Renderer {
+    pub fn new(gl: GL) -> Result<Self, String> {
+        // Compile Shaders
+        let vert_shader = compile_shader(
+            &gl,
+            GL::VERTEX_SHADER,
+            r#"#version 300 es
+            layout(location = 0) in vec3 a_position;
+            layout(location = 1) in vec3 a_color;
+            layout(location = 2) in vec3 a_normal;
+            
+            // Instanced instance-specific coordinates
+            layout(location = 3) in vec3 i_position;
+            layout(location = 4) in vec3 i_rotation;
+            layout(location = 5) in f32 i_scale;
+
+            uniform mat4 u_projection;
+            out vec3 v_color;
+            out vec3 v_normal;
+
+            mat4 get_transform(vec3 pos, vec3 rot, float scale) {
+                // Return instance translation, rotation and scale matrix
+                float cy = cos(rot.y);
+                float sy = sin(rot.y);
+                float cx = cos(rot.x);
+                float sx = sin(rot.x);
+                
+                mat4 m = mat4(1.0);
+                m[0][0] = cy * scale;
+                m[0][2] = -sy * scale;
+                m[1][1] = cx * scale;
+                m[1][2] = sx * scale;
+                m[2][0] = sy * scale;
+                m[2][2] = cy * scale;
+                
+                m[3][0] = pos.x;
+                m[3][1] = pos.y;
+                m[3][2] = pos.z;
+                return m;
+            }
+
+            void main() {
+                mat4 model = get_transform(i_position, i_rotation, i_scale);
+                gl_Position = u_projection * model * vec4(a_position, 1.0);
+                v_color = a_color;
+                v_normal = a_normal;
+            }
+            "#,
+        )?;
+
+        let frag_shader = compile_shader(
+            &gl,
+            GL::FRAGMENT_SHADER,
+            r#"#version 300 es
+            precision highp float;
+            in vec3 v_color;
+            in vec3 v_normal;
+            out vec4 out_color;
+
+            void main() {
+                vec3 light_dir = normalize(vec3(0.5, 1.0, 0.3));
+                float diffuse = max(dot(normalize(v_normal), light_dir), 0.2);
+                vec3 final_color = v_color * (diffuse + 0.3);
+                out_color = vec4(final_color, 1.0);
+            }
+            "#,
+        )?;
+
+        // Create Program
+        let program = gl.create_program().ok_or("Failed to create WebGL Program")?;
+        gl.attach_shader(&program, &vert_shader);
+        gl.attach_shader(&program, &frag_shader);
+        gl.link_program(&program);
+
+        if !gl.get_program_parameter(&program, GL::LINK_STATUS).as_bool().unwrap_or(false) {
+            return Err(gl.get_program_info_log(&program).unwrap_or_else(|| "Unknown linking failure".into()));
+        }
+
+        gl.use_program(Some(&program));
+
+        // Get relative uniform positions
+        let mvp_location = gl.get_uniform_location(&program, "u_projection")
+            .ok_or("Could not locate u_projection uniform")?;
+
+        // Initialize interleaved VBO (Vertex Position + Color + Normal)
+        let vbo = gl.create_buffer().ok_or("Failed to create WebGL geometry buffer")?;
+        
+        // Define clean low-poly octahedron mesh vertex data interleaves
+        // Struct: F32x3 Pos, F32x3 Color, F32x3 Normal
+        #[rustfmt::skip]
+        let vertices: [f32; 54] = [
+             0.0,  1.0,  0.0,   0.9, 0.4, 0.3,   0.0,  1.0,  0.0,
+            -1.0,  0.0, -1.0,   0.3, 0.7, 0.9,  -0.5,  0.5, -0.5,
+             1.0,  0.0, -1.0,   0.4, 0.8, 0.4,   0.5,  0.5, -0.5,
+             
+             0.0,  1.0,  0.0,   0.9, 0.4, 0.3,   0.0,  1.0,  0.0,
+             1.0,  0.0, -1.0,   0.4, 0.8, 0.4,   0.5,  0.5, -0.5,
+             1.0,  0.0,  1.0,   0.8, 0.3, 0.8,   0.5,  0.5,  0.5,
+        ];
+
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&vbo));
+        unsafe {
+            let view = js_sys::Float32Array::view(&vertices);
+            gl.buffer_data_with_array_buffer_view(GL::ARRAY_BUFFER, &view, GL::STATIC_DRAW);
+        }
+
+        // Initialize instance buffer for zero-overhead hardware instancing
+        let instance_buffer = gl.create_buffer().ok_or("Failed to create instance buffer")?;
+
+        // Setup Projection Matrix defaults (60 deg Fov, Width/Height aspect)
+        let mut proj = [0.0; 16];
+        Mat4::perspective(&mut proj, 60.0 * std::f32::consts::PI / 180.0, 16.0 / 9.0, 0.1, 1000.0);
+
+        Ok(Renderer {
+            gl,
+            program,
+            vbo,
+            instance_buffer,
+            mvp_location,
+            projection_matrix: proj,
+        })
+    }
+
+    /// Set viewport limits and recalculate projection aspect ratio dynamically
+    pub fn resize(&mut self, width: i32, height: i32) {
+        self.gl.viewport(0, 0, width, height);
+        let aspect = width as f32 / height as f32;
+        Mat4::perspective(&mut self.projection_matrix, 60.0 * std::f32::consts::PI / 180.0, aspect, 0.1, 1000.0);
+    }
+
+    /// Render standard world systems with full instanced drawings
+    /// Avoids allocations inside the loop block.
+    pub fn render_world(&self, world: &World) {
+        let gl = &self.gl;
+        
+        // Clear viewport canvas
+        gl.clear_color(0.05, 0.05, 0.08, 1.0);
+        gl.clear(GL::COLOR_BUFFER_BIT | GL::DEPTH_BUFFER_BIT);
+        gl.enable(GL::DEPTH_TEST);
+
+        gl.use_program(Some(&self.program));
+
+        // Upload Projection Uniform
+        gl.uniform_matrix4fv_with_f32_array(Some(&self.mvp_location), false, &self.projection_matrix);
+
+        // Bind Base Geometry VBO
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&self.vbo));
+        
+        // Setup Vertex Attribute pointers
+        let stride = 9 * 4; // 9 floats * 4 bytes
+        gl.enable_vertex_attrib_array(0); // Pos
+        gl.vertex_attrib_pointer_with_i32(0, 3, GL::FLOAT, false, stride, 0);
+
+        gl.enable_vertex_attrib_array(1); // Col
+        gl.vertex_attrib_pointer_with_i32(1, 3, GL::FLOAT, false, stride, 3 * 4);
+
+        gl.enable_vertex_attrib_array(2); // Norm
+        gl.vertex_attrib_pointer_with_i32(2, 3, GL::FLOAT, false, stride, 6 * 4);
+
+        // Unpack instance variables directly on the stack
+        let mut instanced_data = [0.0f32; 10000 * 7]; // Up to MAX_ENTITIES * 7 elements (px, py, pz, rx, ry, rz, scale)
+        let mut count = 0;
+
+        for idx in 0..MAX_ENTITIES {
+            if world.active_mask[idx] && world.visible_mask[idx] {
+                let offset = count * 7;
+                let pos = world.positions[idx];
+                let rot = world.rotations[idx];
+                let rend = world.renderables[idx];
+
+                instanced_data[offset]     = pos.x;
+                instanced_data[offset + 1] = pos.y;
+                instanced_data[offset + 2] = pos.z;
+                instanced_data[offset + 3] = rot.x;
+                instanced_data[offset + 4] = rot.y;
+                instanced_data[offset + 5] = rot.z;
+                instanced_data[offset + 6] = rend.scale;
+                count += 1;
+            }
+        }
+
+        if count == 0 {
+            return;
+        }
+
+        // Upload to Instancing GPU Buffer
+        gl.bind_buffer(GL::ARRAY_BUFFER, Some(&self.instance_buffer));
+        unsafe {
+            let view = js_sys::Float32Array::view(&instanced_data[0..(count * 7)]);
+            gl.buffer_data_with_array_buffer_view(GL::ARRAY_BUFFER, &view, GL::DYNAMIC_DRAW);
+        }
+
+        // Setup Instancing Attrib arrays
+        let inst_stride = 7 * 4;
+        gl.enable_vertex_attrib_array(3); // Inst Pos
+        gl.vertex_attrib_pointer_with_i32(3, 3, GL::FLOAT, false, inst_stride, 0);
+        gl.vertex_attrib_divisor(3, 1); // Step per instance
+
+        gl.enable_vertex_attrib_array(4); // Inst Rot
+        gl.vertex_attrib_pointer_with_i32(4, 3, GL::FLOAT, false, inst_stride, 3 * 4);
+        gl.vertex_attrib_divisor(4, 1);
+
+        gl.enable_vertex_attrib_array(5); // Inst Scale
+        gl.vertex_attrib_pointer_with_i32(5, 1, GL::FLOAT, false, inst_stride, 6 * 4);
+        gl.vertex_attrib_divisor(5, 1);
+
+        // DRAW ALL INSTANCES WITH A SINGLE DRAW CALL
+        gl.draw_arrays_instanced_with_i32(GL::TRIANGLES, 0, 6, count as i32);
+
+        // Cleanup divisorship
+        gl.vertex_attrib_divisor(3, 0);
+        gl.vertex_attrib_divisor(4, 0);
+        gl.vertex_attrib_divisor(5, 0);
+    }
+}
+
+fn compile_shader(gl: &GL, shader_type: u32, source: &str) -> Result<WebGlShader, String> {
+    let shader = gl.create_shader(shader_type).ok_or("Failed to create WebGL Shader")?;
+    gl.shader_source(&shader, source);
+    gl.compile_shader(&shader);
+
+    if !gl.get_shader_parameter(&shader, GL::COMPILE_STATUS).as_bool().unwrap_or(false) {
+        return Err(gl.get_shader_info_log(&shader).unwrap_or_else(|| "Shader compile error".into()));
+    }
+    Ok(shader)
+}

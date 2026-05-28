@@ -1,0 +1,6 @@
+{
+  "name": "ZephyrGL Engine",
+  "description": "Ultra-lightweight bare-metal Web 3D engine with zero garbage collection, custom Entity Component System (ECS), raw WebGL2, and progressive HTTP range-streaming pipelines.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

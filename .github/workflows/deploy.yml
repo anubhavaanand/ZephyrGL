@@ -1,0 +1,59 @@
+name: Deploy ZephyrGL Engine to GitHub Pages
+
+on:
+  push:
+    branches:
+      - main
+      - master
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: "pages"
+  cancel-in-progress: true
+
+jobs:
+  build-and-deploy:
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Codebase
+        uses: actions/checkout@v4
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install wasm-pack CLI
+        run: |
+          curl https://rustwasm.github.io/wasm-pack/installer/init.sh -sSf | sh
+
+      - name: Compile core to WebAssembly
+        run: |
+          wasm-pack build --target web --release
+        working-directory: ./core
+
+      - name: Migrate compiled package to public directory
+        run: |
+          mkdir -p ../public/wasm
+          cp core/pkg/zephyrgl_core_bg.wasm public/wasm/ || true
+          cp core/pkg/zephyrgl_core.js public/wasm/ || true
+        working-directory: .
+
+      - name: Setup Pages Configuration
+        uses: actions/configure-pages@v4
+
+      - name: Gather static artifacts
+          uses: actions/upload-pages-artifact@v3
+        with:
+          path: './public'
+
+      - name: Deliver build payload to GitHub Pages
+        id: deployment
+        uses: actions/deploy-pages@v4

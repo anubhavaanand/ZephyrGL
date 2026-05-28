@@ -12,6 +12,9 @@ pub struct Renderer {
     vbo: WebGlBuffer,
     instance_buffer: WebGlBuffer,
     mvp_location: WebGlUniformLocation,
+    light_dir_location: WebGlUniformLocation,
+    view_pos_location: WebGlUniformLocation,
+    intensity_location: WebGlUniformLocation,
     projection_matrix: [f32; 16],
 }
 
@@ -29,11 +32,12 @@ impl Renderer {
             // Instanced instance-specific coordinates
             layout(location = 3) in vec3 i_position;
             layout(location = 4) in vec3 i_rotation;
-            layout(location = 5) in f32 i_scale;
+            layout(location = 5) in float i_scale;
 
             uniform mat4 u_projection;
             out vec3 v_color;
             out vec3 v_normal;
+            out vec3 v_fragPos;
 
             mat4 get_transform(vec3 pos, vec3 rot, float scale) {
                 // Return instance translation, rotation and scale matrix
@@ -41,14 +45,21 @@ impl Renderer {
                 float sy = sin(rot.y);
                 float cx = cos(rot.x);
                 float sx = sin(rot.x);
+                float cz = cos(rot.z);
+                float sz = sin(rot.z);
                 
                 mat4 m = mat4(1.0);
-                m[0][0] = cy * scale;
+                m[0][0] = (cy * cz) * scale;
+                m[0][1] = (cy * sz) * scale;
                 m[0][2] = -sy * scale;
-                m[1][1] = cx * scale;
-                m[1][2] = sx * scale;
-                m[2][0] = sy * scale;
-                m[2][2] = cy * scale;
+                
+                m[1][0] = (sx * sy * cz - cx * sz) * scale;
+                m[1][1] = (sx * sy * sz + cx * cz) * scale;
+                m[1][2] = sx * cy * scale;
+                
+                m[2][0] = (cx * sy * cz + sx * sz) * scale;
+                m[2][1] = (cx * sy * sz - sx * cz) * scale;
+                m[2][2] = cx * cy * scale;
                 
                 m[3][0] = pos.x;
                 m[3][1] = pos.y;
@@ -58,9 +69,11 @@ impl Renderer {
 
             void main() {
                 mat4 model = get_transform(i_position, i_rotation, i_scale);
-                gl_Position = u_projection * model * vec4(a_position, 1.0);
+                vec4 frag_pos = model * vec4(a_position, 1.0);
+                v_fragPos = vec3(frag_pos);
+                v_normal = mat3(model) * a_normal;
                 v_color = a_color;
-                v_normal = a_normal;
+                gl_Position = u_projection * frag_pos;
             }
             "#,
         )?;
@@ -72,13 +85,32 @@ impl Renderer {
             precision highp float;
             in vec3 v_color;
             in vec3 v_normal;
+            in vec3 v_fragPos;
+            
+            uniform vec3 u_lightDir;
+            uniform vec3 u_viewPos;
+            uniform float u_intensity;
+            
             out vec4 out_color;
 
             void main() {
-                vec3 light_dir = normalize(vec3(0.5, 1.0, 0.3));
-                float diffuse = max(dot(normalize(v_normal), light_dir), 0.2);
-                vec3 final_color = v_color * (diffuse + 0.3);
-                out_color = vec4(final_color, 1.0);
+                // Ambient baseline color to prevent complete black shadows
+                vec3 ambient = 0.15 * v_color;
+                
+                // Diffuse (Lambertian) calculation matrix
+                vec3 norm = normalize(v_normal);
+                vec3 lightDir = normalize(-u_lightDir);
+                float diff = max(dot(norm, lightDir), 0.0);
+                vec3 diffuse = diff * v_color * u_intensity;
+                
+                // Specular Glint (Blinn-Phong) calculation for metallic sheen
+                vec3 viewDir = normalize(u_viewPos - v_fragPos);
+                vec3 halfwayDir = normalize(lightDir + viewDir);
+                float spec = pow(max(dot(norm, halfwayDir), 0.0), 32.0); // Shiny material exponent
+                vec3 specular = vec3(0.4) * spec * u_intensity;
+                
+                // Composite final fragment value with absolutely zero allocation flux
+                out_color = vec4(ambient + diffuse + specular, 1.0);
             }
             "#,
         )?;
@@ -98,6 +130,12 @@ impl Renderer {
         // Get relative uniform positions
         let mvp_location = gl.get_uniform_location(&program, "u_projection")
             .ok_or("Could not locate u_projection uniform")?;
+        let light_dir_location = gl.get_uniform_location(&program, "u_lightDir")
+            .ok_or("Could not locate u_lightDir uniform")?;
+        let view_pos_location = gl.get_uniform_location(&program, "u_viewPos")
+            .ok_or("Could not locate u_viewPos uniform")?;
+        let intensity_location = gl.get_uniform_location(&program, "u_intensity")
+            .ok_or("Could not locate u_intensity uniform")?;
 
         // Initialize interleaved VBO (Vertex Position + Color + Normal)
         let vbo = gl.create_buffer().ok_or("Failed to create WebGL geometry buffer")?;
@@ -134,6 +172,9 @@ impl Renderer {
             vbo,
             instance_buffer,
             mvp_location,
+            light_dir_location,
+            view_pos_location,
+            intensity_location,
             projection_matrix: proj,
         })
     }
@@ -147,7 +188,13 @@ impl Renderer {
 
     /// Render standard world systems with full instanced drawings
     /// Avoids allocations inside the loop block.
-    pub fn render_world(&self, world: &World) {
+    pub fn render_world(
+        &self,
+        world: &World,
+        light_dir: &[f32; 3],
+        view_pos: &[f32; 3],
+        intensity: f32,
+    ) {
         let gl = &self.gl;
         
         // Clear viewport canvas
@@ -159,6 +206,11 @@ impl Renderer {
 
         // Upload Projection Uniform
         gl.uniform_matrix4fv_with_f32_array(Some(&self.mvp_location), false, &self.projection_matrix);
+
+        // Upload lighting and camera uniforms
+        gl.uniform3f(Some(&self.light_dir_location), light_dir[0], light_dir[1], light_dir[2]);
+        gl.uniform3f(Some(&self.view_pos_location), view_pos[0], view_pos[1], view_pos[2]);
+        gl.uniform1f(Some(&self.intensity_location), intensity);
 
         // Bind Base Geometry VBO
         gl.bind_buffer(GL::ARRAY_BUFFER, Some(&self.vbo));

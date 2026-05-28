@@ -114,10 +114,10 @@ export class ClientEngine {
       layout(location = 5) in float i_scale;
 
       uniform mat4 u_projection;
-      uniform float u_intensity;
 
       out vec3 v_color;
       out vec3 v_normal;
+      out vec3 v_fragPos;
 
       mat4 get_transform(vec3 pos, vec3 rot, float scale) {
         float cy = cos(rot.y);
@@ -127,7 +127,6 @@ export class ClientEngine {
         float cz = cos(rot.z);
         float sz = sin(rot.z);
         
-        // Formulate Model Matrix
         mat4 m = mat4(1.0);
         m[0][0] = (cy * cz) * scale;
         m[0][1] = (cy * sz) * scale;
@@ -149,9 +148,11 @@ export class ClientEngine {
 
       void main() {
         mat4 modelView = get_transform(i_position, i_rotation, i_scale);
-        gl_Position = u_projection * modelView * vec4(a_position, 1.0);
-        v_color = i_color * u_intensity;
-        v_normal = a_normal;
+        vec4 fragPosVec = modelView * vec4(a_position, 1.0);
+        v_fragPos = vec3(fragPosVec);
+        gl_Position = u_projection * fragPosVec;
+        v_color = i_color;
+        v_normal = mat3(modelView) * a_normal;
       }
     `;
 
@@ -159,18 +160,32 @@ export class ClientEngine {
       precision highp float;
       in vec3 v_color;
       in vec3 v_normal;
+      in vec3 v_fragPos;
+      
+      uniform vec3 u_lightDir;
+      uniform vec3 u_viewPos;
+      uniform float u_intensity;
+      
       out vec4 outColor;
 
       void main() {
-        // Compute basic direction light
-        vec3 normal = normalize(v_normal);
-        vec3 lightDirection = normalize(vec3(0.4, 0.8, 0.3));
-        float diffuse = max(dot(normal, lightDirection), 0.15);
-        vec3 ambient = vec3(0.08, 0.1, 0.15);
+        // Ambient baseline color to prevent complete black shadows
+        vec3 ambient = 0.15 * v_color;
         
-        // Beautiful glowing space material shader math
-        vec3 pixelColor = v_color * (diffuse + 0.35) + ambient;
-        outColor = vec4(pixelColor, 1.0);
+        // Diffuse (Lambertian) calculation matrix
+        vec3 norm = normalize(v_normal);
+        vec3 lightDir = normalize(-u_lightDir);
+        float diff = max(dot(norm, lightDir), 0.0);
+        vec3 diffuse = diff * v_color * u_intensity;
+        
+        // Specular Glint (Blinn-Phong) calculation for metallic sheen
+        vec3 viewDir = normalize(u_viewPos - v_fragPos);
+        vec3 halfwayDir = normalize(lightDir + viewDir);
+        float spec = pow(max(dot(norm, halfwayDir), 0.0), 32.0); // Shiny material exponent
+        vec3 specular = vec3(0.4) * spec * u_intensity;
+        
+        // Composite final fragment value with absolutely zero allocation flux
+        outColor = vec4(ambient + diffuse + specular, 1.0);
       }
     `;
 
@@ -625,6 +640,12 @@ export class ClientEngine {
 
     const uProjLocation = gl.getUniformLocation(this.program, "u_projection");
     gl.uniformMatrix4fv(uProjLocation, false, this.viewProjMat);
+
+    const uLightDirLocation = gl.getUniformLocation(this.program, "u_lightDir");
+    gl.uniform3f(uLightDirLocation, 0.5, 1.0, 0.3);
+
+    const uViewPosLocation = gl.getUniformLocation(this.program, "u_viewPos");
+    gl.uniform3f(uViewPosLocation, this.camX, this.camY, this.camZ);
 
     const uIntensityLocation = gl.getUniformLocation(this.program, "u_intensity");
     gl.uniform1f(uIntensityLocation, this.shaderIntensity);

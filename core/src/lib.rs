@@ -6,12 +6,15 @@ use crate::renderer::Renderer;
 use web_sys::WebGl2RenderingContext;
 
 mod spatial;
+mod physics;
 
 #[wasm_bindgen]
 pub struct Engine {
     world: World,
     renderer: Renderer,
     spatial_index: spatial::SpatialOctree,
+    physics_system: physics::PhysicsEngine,
+    physics_handles: Vec<Option<rapier3d::dynamics::RigidBodyHandle>>,
 }
 
 #[wasm_bindgen]
@@ -24,27 +27,31 @@ impl Engine {
         console_error_panic_hook::set_once();
 
         let mut world = World::new();
+        let mut physics_system = physics::PhysicsEngine::new();
+        let mut physics_handles = vec![None; MAX_ENTITIES];
 
         // Spawn a series of initial default orbital entities
         for i in 0..100 {
             let offset = i as f32;
-            world.spawn(
-                Position {
-                    x: (offset * 0.15).cos() * (12.0 + offset * 0.05),
-                    y: (offset * 0.2).sin() * 2.0,
-                    z: -(offset * 0.15).sin() * (12.0 + offset * 0.05),
-                },
-                Rotation {
-                    x: offset * 0.05,
-                    y: offset * 0.1,
-                    z: 0.0,
-                },
-                Renderable {
-                    mesh_id: 0,
-                    material_id: 0,
-                    scale: 0.2 + (i % 5) as f32 * 0.1,
-                }
-            );
+            let pos = Position {
+                x: (offset * 0.15).cos() * (12.0 + offset * 0.05),
+                y: (offset * 0.2).sin() * 2.0,
+                z: -(offset * 0.15).sin() * (12.0 + offset * 0.05),
+            };
+            let rot = Rotation {
+                x: offset * 0.05,
+                y: offset * 0.1,
+                z: 0.0,
+            };
+            let rend = Renderable {
+                mesh_id: 0,
+                material_id: 0,
+                scale: 0.2 + (i % 5) as f32 * 0.1,
+            };
+            if let Some(entity_id) = world.spawn(pos, rot, rend) {
+                let handle = physics_system.spawn_dynamic_cube(pos, rend.scale);
+                physics_handles[entity_id] = Some(handle);
+            }
         }
 
         let renderer = Renderer::new(gl)?;
@@ -62,16 +69,50 @@ impl Engine {
             world,
             renderer,
             spatial_index,
+            physics_system,
+            physics_handles,
         })
     }
 
     /// Executed on every frame browser-tick from requestAnimationFrame
-    pub fn tick(&mut self, delta_time: f32) {
+    pub fn tick(
+        &mut self,
+        delta_time: f32,
+        cam_x: f32,
+        cam_y: f32,
+        cam_z: f32,
+        light_dx: f32,
+        light_dy: f32,
+        light_dz: f32,
+        intensity: f32,
+    ) {
+        // Step 1: Step physics system
+        self.physics_system.step(delta_time);
+
+        // Step 2: Unify positions. Sync physical bodies into raw ECS vectors
+        for i in 0..self.world.active_mask.len() {
+            if self.world.active_mask[i] {
+                if let Some(rb_handle) = self.physics_handles[i] {
+                    if let Some(body) = self.physics_system.rigid_body_set.get(rb_handle) {
+                        let translation = body.translation();
+                        self.world.positions[i].x = translation.x;
+                        self.world.positions[i].y = translation.y;
+                        self.world.positions[i].z = translation.z;
+                    }
+                }
+            }
+        }
+
         // Update physics system
         self.world.update_movement_system(delta_time);
 
-        // Render world
-        self.renderer.render_world(&self.world);
+        // Render world with Blinn-Phong directional lights and view position
+        self.renderer.render_world(
+            &self.world,
+            &[light_dx, light_dy, light_dz],
+            &[cam_x, cam_y, cam_z],
+            intensity,
+        );
     }
 
     /// Run dynamic frustum culling on static sectors or dynamic view coordinates
@@ -99,22 +140,27 @@ impl Engine {
 
     /// Spawn a custom chunk / entity into the current active scene
     pub fn spawn_entity(&mut self, px: f32, py: f32, pz: f32, rx: f32, ry: f32, rz: f32, scale: f32) -> bool {
-        let spawn_ok = self.world.spawn(
-            Position { x: px, y: py, z: pz },
-            Rotation { x: rx, y: ry, z: rz },
-            Renderable { mesh_id: 0, material_id: 0, scale }
-        ).is_some();
-        if spawn_ok {
+        let pos = Position { x: px, y: py, z: pz };
+        let rot = Rotation { x: rx, y: ry, z: rz };
+        let rend = Renderable { mesh_id: 0, material_id: 0, scale };
+        if let Some(entity_id) = self.world.spawn(pos, rot, rend) {
+            let handle = self.physics_system.spawn_dynamic_cube(pos, scale);
+            self.physics_handles[entity_id] = Some(handle);
             self.rebuild_spatial_index();
+            true
+        } else {
+            false
         }
-        spawn_ok
     }
 
     /// Retract and clear all active entities inside the world
     pub fn clear_entities(&mut self) {
         for idx in 0..self.world.active_mask.len() {
             self.world.despawn(idx);
+            self.physics_handles[idx] = None;
         }
+        self.physics_system.rigid_body_set.clear();
+        self.physics_system.collider_set.clear();
         self.rebuild_spatial_index();
     }
 

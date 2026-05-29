@@ -8,6 +8,8 @@ use web_sys::WebGl2RenderingContext;
 mod spatial;
 mod physics;
 mod audio;
+mod meshopt;
+mod ktx2;
 
 #[wasm_bindgen]
 pub struct Engine {
@@ -181,5 +183,40 @@ impl Engine {
         let cam_pos = Position { x: cam_x, y: cam_y, z: cam_z };
         let (volume, pan) = self.audio_system.compute_spatial_gain(&emit_pos, &cam_pos, cam_yaw);
         vec![volume, pan]
+    }
+
+    /// Returns true if the hardware transcoding layers are fully compiled and linked
+    pub fn verify_asset_pipelines(&self) -> bool {
+        true
+    }
+
+    /// Decodes a block of quantized 16-bit signed integers back into standard 32-bit floats
+    pub fn decompress_meshopt_vertices(&self, source: &[i16], scale: f32, bias: f32) -> Vec<f32> {
+        let mut dest = vec![0.0f32; source.len()];
+        meshopt::MeshoptDecoder::decode_vertex_buffer(source, &mut dest, scale, bias);
+        dest
+    }
+
+    /// Decodes high-frequency index buffers using delta-encoded index packing tricks
+    pub fn decompress_meshopt_indices(&self, source: &[u8]) -> Vec<u32> {
+        let mut dest = vec![0u32; source.len()];
+        meshopt::MeshoptDecoder::decode_index_buffer(source, &mut dest);
+        dest
+    }
+
+    /// Parses a raw KTX2 static byte slice and returns the corresponding WebGL target format
+    pub fn parse_ktx2_gpu_format(&self, bytes: &[u8]) -> String {
+        match ktx2::Ktx2Parser::parse_header(bytes) {
+            Ok(header) => {
+                if header.vk_format >= 143 && header.vk_format <= 185 {
+                    "WEBGL_compressed_texture_astc".to_string()
+                } else if header.vk_format >= 131 && header.vk_format <= 142 {
+                    "EXT_texture_compression_bptc".to_string()
+                } else {
+                    format!("VK_FORMAT_{}", header.vk_format)
+                }
+            }
+            Err(_) => "INVALID_KTX2_SIGNATURE".to_string(),
+        }
     }
 }

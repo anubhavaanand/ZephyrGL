@@ -511,23 +511,38 @@ export class ClientEngine {
 
   public triggerSectorFetch(sectorName: string) {
     this.currentSector = sectorName;
-    const size = 128 + Math.floor(Math.random() * 512);
-    const startByte = Math.floor(Math.random() * 1024 * 1024);
-    const endByte = startByte + size * 1024;
+    const meshSize = 92 + Math.floor(Math.random() * 80); // Compact 16-bit quantized mesh
+    const texSize = 210 + Math.floor(Math.random() * 120); // Compact transcoded ASTC texture
     
+    const startByteMesh = Math.floor(Math.random() * 50000);
+    const endByteMesh = startByteMesh + meshSize * 1024;
+    
+    const startByteTex = Math.floor(Math.random() * 100000);
+    const endByteTex = startByteTex + texSize * 1024;
+
+    // Push Meshopt geometry log
     this.pushLog(
       sectorName, 
-      `Fetching spatial node boundary: gzipped mesh segments`, 
-      size, 
+      `Unpacking direct index range: Meshopt delta-packed vertex array`, 
+      meshSize, 
       "fetching",
-      `bytes=${startByte}-${endByte}`
+      `bytes=${startByteMesh}-${endByteMesh}`
+    );
+
+    // Push KTX2 texture header resolution log
+    this.pushLog(
+      sectorName, 
+      `Validating Khronos header: streaming GPU ASTC/BC7 texture segments`, 
+      texSize, 
+      "fetching",
+      `bytes=${startByteTex}-${endByteTex}`
     );
 
     // Simulate progressive network range stream timings
     setTimeout(() => {
       this.updateLogStatus(sectorName, "transcoding");
       
-      // Simulate GPU basis native transcoding astc/bc7
+      // Simulate GPU basis native transcoding astc/bc7 & Meshopt quantization bit-shifting back to Float32
       setTimeout(() => {
         this.updateLogStatus(sectorName, "loaded");
         // Spawn chunks of crystals representing the newly loaded sector objects
